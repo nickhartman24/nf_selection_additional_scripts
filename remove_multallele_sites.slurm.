@@ -1,0 +1,84 @@
+#!/bin/bash
+#SBATCH --job-name=prepare_pbs
+#SBATCH --output=prepare_pbs-%j.out
+#SBATCH --error=prepare_pbs-%j.err
+#SBATCH --time=24:00:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=16G
+#SBATCH --partition=acpu
+#SBATCH --qos=cpu-normal
+
+set -euo pipefail
+module load bcftools
+
+SAMPLE_DIR="$SLURM_SUBMIT_DIR" #This should be /pbs_EAS_EUR_YRI
+LIFT_DIR=/scratch/alpine/niha1797/EDAR/nf-selection/data/hg38_VCFs/hg38_all_pops
+OUT_DIR="$SAMPLE_DIR/file_prep_output"
+SAMPLES="$SAMPLE_DIR/EAS_EUR_YRI_samples.txt"
+
+mkdir -p "$OUT_DIR"
+WORK="$OUT_DIR/source_files_${SLURM_JOB_ID}"
+mkdir "$WORK"
+
+for file in EAS.txt EUR.txt YRI.txt EAS_EUR_YRI_samples.txt; do
+    if [[ ! -s "$SAMPLE_DIR/$file" ]]; then
+        echo "ERROR: Missing or empty $SAMPLE_DIR/$file" >&2
+        exit 1
+    fi
+done
+
+# Check that the combined list matches the three population files
+# and that no sample appears more than once.
+cat "$SAMPLE_DIR/EAS.txt" "$SAMPLE_DIR/EUR.txt" "$SAMPLE_DIR/YRI.txt" |
+    sort > "$WORK/expected_samples.txt"
+sort "$SAMPLES" > "$WORK/combined_samples.txt"
+
+if ! cmp -s "$WORK/expected_samples.txt" "$WORK/combined_samples.txt"; then
+    echo "ERROR: Combined sample list does not match the population lists" >&2
+    exit 1
+fi
+
+if [[ -n $(uniq -d "$WORK/combined_samples.txt") ]]; then
+    echo "ERROR: Duplicate sample IDs in combined list" >&2
+    exit 1
+fi
+
+AUTOSOMES=$(printf 'chr%s,' {1..22})
+AUTOSOMES=${AUTOSOMES%,}
+FILES=()
+
+for chr in {1..22}; do
+    INPUT="$LIFT_DIR/chr${chr}_hg38.vcf.gz"
+    PART="$WORK/source_chr${chr}.vcf.gz"
+
+    echo "Processing source chromosome $chr"
+    bcftools view -S "$SAMPLES" -t "$AUTOSOMES" \
+        -m2 -M2 -v snps \
+        -i 'REF~"^[ACGTacgt]$" && ALT~"^[ACGTacgt]$"' \
+        -Oz -o "$PART" "$INPUT"
+    bcftools index -c "$PART"
+    FILES+=("$PART")
+done
+
+# Source files can overlap in target coordinates, so combine with -a.
+MERGED="$OUT_DIR/EAS_EUR_YRI_biallelic_snps.vcf.gz"
+FINAL="$OUT_DIR/EAS_EUR_YRI_biallelic_snps.vcf"
+
+bcftools concat -a -Oz -o "$MERGED" "${FILES[@]}"
+bcftools index -c "$MERGED"
+bcftools query -f '%CHROM\t%POS\n' "$MERGED" |
+  uniq -d > "$OUT_DIR/duplicate_positions.txt"
+
+if [[ -s "$OUT_DIR/duplicate_positions.txt" ]]; then
+    echo "ERROR: Duplicate positions found; inspect $OUT_DIR/duplicate_positions.txt" >&2
+    exit 1
+fi
+bcftools view -Ov -o "$FINAL" "$MERGED"
+
+printf 'path_vcf,path_pop1,path_pop2,path_popout\n%s,%s,%s,%s\n' \
+    "$FINAL" "$SAMPLE_DIR/EAS.txt" "$SAMPLE_DIR/EUR.txt" \
+    "$SAMPLE_DIR/YRI.txt" > "$OUT_DIR/design_file.csv"
+
+echo "Created $FINAL and $OUT_DIR/design_file.csv"
+echo "Retained intermediate files in $WORK"
